@@ -19,15 +19,23 @@ package msgconv
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmime"
+	"go.mau.fi/util/exos"
 	"go.mau.fi/util/ffmpeg"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"golang.org/x/image/draw"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
@@ -36,6 +44,136 @@ import (
 
 const thumbnailMaxSize = 72
 const thumbnailMinSize = 24
+
+const (
+	maxVideoThumbnailBytes  = 4 * 1024 * 1024
+	maxVideoThumbnailPixels = 4096 * 4096
+	videoThumbnailTimeout   = 5 * time.Second
+)
+
+func reuploadVideoThumbnail(ctx context.Context, msg *waE2E.VideoMessage, info *event.FileInfo) {
+	var data []byte
+	if path := msg.GetThumbnailDirectPath(); path != "" {
+		var err error
+		data, err = downloadVideoThumbnail(ctx, msg, path)
+		if err != nil {
+			zerolog.Ctx(ctx).Debug().Err(err).Msg("Failed to download video thumbnail")
+			data = nil
+		}
+	}
+	inline := msg.GetJPEGThumbnail()
+	if len(data) == 0 && len(inline) == 0 {
+		return
+	}
+	uploadCtx, cancel := context.WithTimeout(ctx, videoThumbnailTimeout)
+	defer cancel()
+	roomID := getPortal(ctx).MXID
+	if thumbnailInfo := videoThumbnailInfo(ctx, data); thumbnailInfo != nil && reuploadThumbnail(uploadCtx, roomID, info, data, thumbnailInfo) {
+		return
+	}
+	if uploadCtx.Err() != nil {
+		return
+	}
+	if thumbnailInfo := videoThumbnailInfo(ctx, inline); thumbnailInfo != nil {
+		// Matrix uploads may encrypt the bytes in place.
+		reuploadThumbnail(uploadCtx, roomID, info, bytes.Clone(inline), thumbnailInfo)
+	}
+}
+
+func downloadVideoThumbnail(ctx context.Context, msg *waE2E.VideoMessage, path string) ([]byte, error) {
+	// whatsmeow's DownloadThumbnail only supports link previews.
+	const mediaVideoThumbnail whatsmeow.MediaType = "WhatsApp Video Thumbnail Keys"
+	encHash, hash, mediaKey := msg.GetThumbnailEncSHA256(), msg.GetThumbnailSHA256(), msg.GetMediaKey()
+	if len(hash) != sha256.Size {
+		return nil, whatsmeow.ErrInvalidMediaSHA256
+	}
+	if len(encHash) == 0 || bytes.Equal(encHash, hash) {
+		encHash, mediaKey = nil, nil
+	}
+	// whatsmeow appends query parameters with an ampersand.
+	if !strings.Contains(path, "?") {
+		path += "?"
+	}
+	file, cleanup, err := exos.CreateTemp("whatsapp-video-thumbnail")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	downloadCtx, cancel := context.WithTimeout(ctx, videoThumbnailTimeout)
+	defer cancel()
+	err = getClient(ctx).DownloadMediaWithPathToFile(
+		downloadCtx, path, encHash, hash, mediaKey, mediaVideoThumbnail, "thumbnail-video", false, videoThumbnailFile{file},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(file)
+}
+
+type videoThumbnailFile struct {
+	whatsmeow.File
+}
+
+// ReadFrom bounds the CDN response as whatsmeow copies it into the file.
+func (file videoThumbnailFile) ReadFrom(src io.Reader) (int64, error) {
+	// Each download attempt must replace any data written by previous attempts.
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	if err := file.Truncate(0); err != nil {
+		return 0, err
+	}
+	size, err := io.Copy(file.File, io.LimitReader(src, maxVideoThumbnailBytes+1))
+	if size > maxVideoThumbnailBytes {
+		return size, fmt.Errorf("video thumbnail exceeds %d bytes", maxVideoThumbnailBytes)
+	}
+	return size, err
+}
+
+func videoThumbnailInfo(ctx context.Context, data []byte) *event.FileInfo {
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) > maxVideoThumbnailBytes {
+		zerolog.Ctx(ctx).Debug().Int("size", len(data)).Msg("Video thumbnail exceeds size limit")
+		return nil
+	}
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err == nil {
+		if config.Width <= 0 || config.Height <= 0 || config.Width > maxVideoThumbnailPixels/config.Height {
+			zerolog.Ctx(ctx).Debug().Int("width", config.Width).Int("height", config.Height).Msg("Video thumbnail exceeds dimension limit")
+			return nil
+		}
+		_, _, err = image.Decode(bytes.NewReader(data))
+	}
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Failed to decode video thumbnail")
+		return nil
+	}
+	return &event.FileInfo{
+		Width:    config.Width,
+		Height:   config.Height,
+		Size:     len(data),
+		MimeType: http.DetectContentType(data),
+	}
+}
+
+func reuploadThumbnail(ctx context.Context, roomID id.RoomID, info *event.FileInfo, data []byte, thumbnailInfo *event.FileInfo) bool {
+	url, file, err := getIntent(ctx).UploadMedia(
+		ctx, roomID, data, "thumbnail"+exmime.ExtensionFromMimetype(thumbnailInfo.MimeType), thumbnailInfo.MimeType,
+	)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload thumbnail")
+		return false
+	}
+	info.ThumbnailURL = url
+	info.ThumbnailFile = file
+	info.ThumbnailInfo = thumbnailInfo
+	return true
+}
 
 func createThumbnailAndGetSize(source io.Reader, pngThumbnail bool) ([]byte, int, int, error) {
 	src, err := decodeImage(source)
